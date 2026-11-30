@@ -65,7 +65,7 @@ type GlyphCache = clru::CLruCache<
 i_slint_core::thread_local!(static GLYPH_CACHE: core::cell::RefCell<GlyphCache>  =
     core::cell::RefCell::new(
         clru::CLruCache::with_config(
-            clru::CLruCacheConfig::new(core::num::NonZeroUsize::new(1024 * 1024).unwrap())
+            clru::CLruCacheConfig::new(i_slint_core::cache_limits::CacheLimits::get().glyph_bytes)
                 .with_scale(RenderableGlyphWeightScale)
         )
     )
@@ -318,4 +318,47 @@ impl super::GlyphRenderer for VectorFont {
     fn scale_delta(&self) -> super::Fixed<u16, 8> {
         super::Fixed::from_integer(1)
     }
+}
+
+#[cfg(test)]
+#[test]
+#[cfg_attr(miri, ignore)] // Miri cannot spawn the child test process.
+fn configured_glyph_budget_evicts_by_bitmap_size() {
+    if std::env::var_os("SLINT_TEST_GLYPH_BUDGET_CHILD").is_none() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("configured_glyph_budget_evicts_by_bitmap_size")
+                .env("SLINT_TEST_GLYPH_BUDGET_CHILD", "1")
+                .env("SLINT_GLYPH_CACHE_KIB", "1")
+                .status()
+                .unwrap()
+                .success()
+        );
+        return;
+    }
+    let glyph = RenderableVectorGlyph {
+        x: Fixed::from_integer(0),
+        y: Fixed::from_integer(0),
+        width: PhysicalLength::new(32),
+        height: PhysicalLength::new(20),
+        alpha_map: alloc::vec![255; 640].into(),
+        pixel_stride: 32,
+        glyph_origin_x: 0.0,
+    };
+    GLYPH_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        for id in [1, 2] {
+            let key = GlyphCacheKey {
+                font_blob_id: 1,
+                font_index: 0,
+                pixel_size: PhysicalLength::new(24),
+                glyph_id: NonZeroU16::new(id).unwrap(),
+                coords_hash: 0,
+                subpixel_bin: 0,
+            };
+            cache.put_with_weight(key, glyph.clone()).ok().unwrap();
+        }
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.weight(), 640);
+    });
 }

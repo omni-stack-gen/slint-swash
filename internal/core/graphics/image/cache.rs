@@ -50,7 +50,7 @@ crate::thread_local!(pub(crate) static IMAGE_CACHE: core::cell::RefCell<ImageCac
     core::cell::RefCell::new(
         ImageCache(
             clru::CLruCache::with_config(
-                clru::CLruCacheConfig::new(core::num::NonZeroUsize::new(5 * 1024 * 1024).unwrap())
+                clru::CLruCacheConfig::new(crate::cache_limits::CacheLimits::get().image_bytes)
                     .with_scale(ImageWeightInBytes)
             )
         )
@@ -168,6 +168,34 @@ pub fn replace_cached_image(key: ImageCacheKey, value: ImageInner) {
 #[cfg(all(test, feature = "image-decoders"))]
 mod tests {
     use crate::graphics::Rgba8Pixel;
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Miri cannot spawn the child test process.
+    fn configured_image_cache_evicts_by_pixel_weight() {
+        if std::env::var_os("SLINT_TEST_IMAGE_BUDGET_CHILD").is_none() {
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("configured_image_cache_evicts_by_pixel_weight")
+                    .env("SLINT_TEST_IMAGE_BUDGET_CHILD", "1")
+                    .env("SLINT_IMAGE_CACHE_KIB", "1")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        use super::*;
+        let pixels = Image::from_rgba8(crate::graphics::SharedPixelBuffer::new(16, 12));
+        for key in [1, 2] {
+            replace_cached_image(ImageCacheKey::EmbeddedData(key), pixels.0.clone());
+        }
+        IMAGE_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            assert_eq!(cache.0.len(), 1);
+            assert_eq!(cache.0.weight(), 768);
+            assert!(cache.0.contains(&ImageCacheKey::EmbeddedData(2)));
+        });
+    }
 
     #[test]
     fn test_path_cache_invalidation() {

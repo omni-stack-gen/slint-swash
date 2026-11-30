@@ -233,17 +233,35 @@ pub(crate) fn with_event_loop_proxy<R>(f: impl FnOnce(Option<&dyn EventLoopProxy
 
 /// This enum describes the different error scenarios that may occur when [`set_platform`]
 /// fails.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 #[repr(C)]
 #[non_exhaustive]
 pub enum SetPlatformError {
     /// The platform has already been initialized in an earlier call to [`set_platform`].
     AlreadySet,
+    /// A cache limit in the process environment is invalid.
+    #[cfg(feature = "std")]
+    InvalidCacheBudget,
+}
+
+impl core::fmt::Debug for SetPlatformError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::AlreadySet => f.write_str("AlreadySet"),
+            #[cfg(feature = "std")]
+            Self::InvalidCacheBudget => core::fmt::Display::fmt(self, f),
+        }
+    }
 }
 
 impl core::fmt::Display for SetPlatformError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            #[cfg(feature = "std")]
+            Self::InvalidCacheBudget => match crate::cache_limits::CacheLimits::configured() {
+                Err(name) => write!(f, "invalid cache budget in {name}"),
+                Ok(_) => f.write_str("invalid cache budget"),
+            },
             SetPlatformError::AlreadySet => {
                 f.write_str("The platform has already been initialized.")
             }
@@ -255,8 +273,13 @@ impl core::error::Error for SetPlatformError {}
 
 /// Set the Slint platform abstraction.
 ///
-/// If the platform abstraction was already set this will return `Err`.
+/// Returns [`SetPlatformError::AlreadySet`] if the platform was already set.
+/// With the `std` feature, an invalid cache budget in the environment returns
+/// `SetPlatformError::InvalidCacheBudget`. The error message names the variable.
 pub fn set_platform(platform: Box<dyn Platform + 'static>) -> Result<(), SetPlatformError> {
+    #[cfg(feature = "std")]
+    crate::cache_limits::CacheLimits::configured()
+        .map_err(|_| SetPlatformError::InvalidCacheBudget)?;
     crate::context::GLOBAL_CONTEXT.with(|instance| {
         if instance.get().is_some() {
             return Err(SetPlatformError::AlreadySet);

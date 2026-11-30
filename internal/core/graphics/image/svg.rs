@@ -98,11 +98,6 @@ struct RasterEntry {
 }
 
 #[cfg(feature = "std")]
-const RASTER_CACHE_BYTES: usize = 2 * 1024 * 1024;
-#[cfg(feature = "std")]
-const RASTER_CACHE_ENTRIES: usize = 32;
-
-#[cfg(feature = "std")]
 crate::thread_local!(static RASTER_CACHE: core::cell::RefCell<alloc::collections::VecDeque<RasterEntry>> =
     const { core::cell::RefCell::new(alloc::collections::VecDeque::new()) });
 
@@ -140,11 +135,12 @@ pub(super) fn render_cached(
         cache.retain(|entry| {
             !vtable::VWeak::ptr_eq(&entry.source, &weak) && entry.source.upgrade().is_some()
         });
-        if bytes > RASTER_CACHE_BYTES {
+        let limits = crate::cache_limits::CacheLimits::get();
+        if bytes > limits.svg_bytes.get() {
             return;
         }
-        while cache.len() >= RASTER_CACHE_ENTRIES
-            || cache.iter().map(|entry| entry.bytes).sum::<usize>() + bytes > RASTER_CACHE_BYTES
+        while cache.len() >= limits.svg_entries.get()
+            || cache.iter().map(|entry| entry.bytes).sum::<usize>() > limits.svg_bytes.get() - bytes
         {
             cache.pop_front();
         }
@@ -227,6 +223,39 @@ mod raster_tests {
         }
     }
     #[test]
+    #[cfg_attr(miri, ignore)] // Miri cannot spawn the child test process.
+    fn configured_raster_budget_bounds_entries_and_bytes() {
+        if std::env::var_os("SLINT_TEST_RASTER_BUDGET_CHILD").is_none() {
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("configured_raster_budget_bounds_entries_and_bytes")
+                    .env("SLINT_TEST_RASTER_BUDGET_CHILD", "1")
+                    .env("SLINT_SVG_CACHE_ENTRIES", "2")
+                    .env("SLINT_SVG_CACHE_KIB", "4")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        let sources = [image(), image(), image()];
+        for size in [euclid::size2(16, 8), euclid::size2(40, 20)] {
+            for source in &sources {
+                source.render_to_buffer(Some(size)).unwrap();
+            }
+            RASTER_CACHE.with(|cache| {
+                let cache = cache.borrow();
+                let expected = if size.width == 16 { 2 } else { 1 };
+                assert_eq!(cache.len(), expected);
+                assert_eq!(
+                    cache.iter().map(|e| e.bytes).sum::<usize>(),
+                    expected * size.area() as usize * 4
+                );
+            });
+        }
+    }
+
+    #[test]
     fn svg_same_size_reuses_raster() {
         let image = image();
         let a = pixels(image.render_to_buffer(Some(euclid::size2(32, 16))).unwrap());
@@ -286,7 +315,7 @@ mod raster_tests {
         for source in &sources[1..] {
             let _ = source.render_to_buffer(None).unwrap();
         }
-        RASTER_CACHE.with(|cache| assert_eq!(cache.borrow().len(), RASTER_CACHE_ENTRIES));
+        RASTER_CACHE.with(|cache| assert_eq!(cache.borrow().len(), 32));
         let again = pixels(sources[0].render_to_buffer(None).unwrap());
         assert_ne!(first.as_bytes().as_ptr(), again.as_bytes().as_ptr());
         for source in &sources[0..3] {
@@ -294,7 +323,7 @@ mod raster_tests {
         }
         RASTER_CACHE.with(|cache| {
             let cache = cache.borrow();
-            assert!(cache.iter().map(|entry| entry.bytes).sum::<usize>() <= RASTER_CACHE_BYTES);
+            assert!(cache.iter().map(|entry| entry.bytes).sum::<usize>() <= 2 * 1024 * 1024);
             assert!(cache.len() <= 2);
         });
         let size = Some(euclid::size2(2048, 1024));

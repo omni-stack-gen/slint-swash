@@ -90,6 +90,8 @@ impl SlintContext {
     /// perfectly usable, but are not the thread's current one, so code holding such a
     /// context has to be explicit about it (e.g. [`Self::new_timer`]).
     pub fn new(platform: Box<dyn Platform + 'static>) -> Self {
+        #[cfg(feature = "std")]
+        crate::cache_limits::CacheLimits::get();
         #[cfg(feature = "shared-parley")]
         let collection = i_slint_common::sharedfontique::create_collection(true);
 

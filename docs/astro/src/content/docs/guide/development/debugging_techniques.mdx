@@ -92,3 +92,22 @@ might be worthwhile to render the entire chart once into a texture and therefore
 
 Note that extensive use of this technique comes at the expense of increased GPU memory usage and memory throughput.
 
+
+## Cache Budgets
+
+Native applications can set the following environment variables before starting.
+Slint reads the budgets once, at platform initialization or first cache use.
+Each value must be a positive integer and fit the target's address space after conversion.
+For example, setting `SLINT_SVG_CACHE_ENTRIES=0` makes `slint::platform::set_platform()` return `Err(SetPlatformError::InvalidCacheBudget)`.
+The error message names the invalid environment variable.
+Accessing a cache before platform initialization also reads the budgets and panics if a value is invalid.
+
+| Variable | Default | Cache |
+| --- | ---: | --- |
+| `SLINT_IMAGE_CACHE_KIB` | 5120 KiB | Decoded images with a cache key |
+| `SLINT_SVG_CACHE_KIB` | 2048 KiB | Rasterized SVG pixels |
+| `SLINT_SVG_CACHE_ENTRIES` | 32 | Rasterized SVG entries |
+| `SLINT_GLYPH_CACHE_KIB` | 1024 KiB | Software renderer glyph bitmaps |
+
+The caches allocate on demand.
+Applications retain images for as long as they hold a reference to them.

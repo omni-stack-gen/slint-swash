@@ -1392,9 +1392,11 @@ impl core::fmt::Display for PlatformError {
             PlatformError::NoEventLoopProvider => {
                 f.write_str("The Slint platform does not provide an event loop")
             }
-            PlatformError::SetPlatformError(_) => {
+            PlatformError::SetPlatformError(crate::platform::SetPlatformError::AlreadySet) => {
                 f.write_str("The Slint platform was initialized in another thread")
             }
+            #[cfg(feature = "std")]
+            PlatformError::SetPlatformError(e) => core::fmt::Display::fmt(e, f),
             PlatformError::Unsupported => {
                 f.write_str("The operation is not supported by the current platform")
             }

@@ -432,7 +432,9 @@ pub mod platform {
 
     /// Set the Slint platform abstraction.
     ///
-    /// If the platform abstraction was already set this will return `Err`.
+    /// Returns [`SetPlatformError::AlreadySet`] if the platform was already set.
+    /// With the `std` feature, an invalid cache budget in the environment returns
+    /// `SetPlatformError::InvalidCacheBudget`. The error message names the variable.
     pub fn set_platform(
         platform: alloc::boxed::Box<dyn Platform + 'static>,
     ) -> Result<(), SetPlatformError> {

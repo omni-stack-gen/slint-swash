@@ -35,6 +35,9 @@ pub use std::thread_local;
 pub mod accessibility;
 pub mod animations;
 pub mod api;
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub mod cache_limits;
 pub mod callbacks;
 pub mod component_factory;
 pub mod context;
