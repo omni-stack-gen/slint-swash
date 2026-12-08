@@ -149,6 +149,11 @@ register_tool(ExtensionTool {
 `register_tool` returns `Err` for the name of a built-in tool, and for a name that is already registered.
 The error says which of the two it was.
 
+The handler runs on the Slint event loop, in the task that serves the connection.
+It must not block: while it runs, the application neither renders nor handles input.
+It must not panic: this server does not catch a panic in a handler, so one takes the whole application down.
+Return `Err` for anything the tool cannot do.
+
 ## Key Files
 
 | File | Purpose |
