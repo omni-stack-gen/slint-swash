@@ -96,9 +96,13 @@ The HTTP server is built directly on `async-net` (async TCP) and `httparse` (HTT
 
 ### Security
 
-- **Localhost only**: the server binds to `127.0.0.1`, not `0.0.0.0`.
+- **Bind address**: the server binds to `SLINT_MCP_BIND`, which defaults to `127.0.0.1`.
+  Set it to the device's own address to reach the endpoint from another machine.
+  A bind that fails is retried once a second, for up to 60 attempts.
 - **Origin validation**: cross-origin requests from non-localhost origins are rejected with 403.
-- **No authentication**: since the server is localhost-only and intended for development/testing, there is no auth mechanism.
+  This is independent of the bind address.
+- **No authentication**: the server is intended for development and testing, so it has no auth mechanism.
+  Keep the default loopback bind unless the network is trusted.
 
 ### Tool Dispatch
 
@@ -125,6 +129,25 @@ The MCP transport uses the `serde_json`-based serialization, while the system-te
 3. Add a match arm in `handle_tool_call()`.
 4. If the tool needs new introspection capabilities, add methods to `IntrospectionState` in `introspection/mod.rs` so both transports can use them.
 5. Update the `instructions` string in the `initialize` response if the new tool changes the recommended workflow.
+
+## Registering a Tool From Another Crate
+
+A product adds its own tools without changing this crate. Build an `ExtensionTool` and register it from the application's startup code:
+
+```rust
+use i_slint_backend_testing::mcp_server::{register_tool, ExtensionTool};
+
+register_tool(ExtensionTool {
+    name: "reboot_device",
+    description: "Reboot the device.",
+    input_schema: serde_json::json!({ "type": "object", "properties": {} }),
+    handler: Box::new(|_args| Ok(serde_json::json!({ "scheduled": true }))),
+})?;
+```
+
+`tools/list` advertises a registered tool after the built-ins, and `tools/call` dispatches to its handler.
+`register_tool` returns `Err` for the name of a built-in tool.
+Registering a name that is already registered replaces the tool registered under it.
 
 ## Key Files
 

@@ -224,6 +224,17 @@ If `SLINT_MCP_PORT` is not set, no server is started and there is no runtime ove
 Do not add `mcp` to the `[features]` section of your `Cargo.toml` — use the `--features`
 flag on the command line instead.
 
+`SLINT_MCP_BIND` controls which address the server binds to; it defaults to `127.0.0.1`.
+Set it to the device's own address to reach the endpoint from another machine:
+
+```sh
+SLINT_EMIT_DEBUG_INFO=1 SLINT_MCP_PORT=8080 SLINT_MCP_BIND=192.168.1.103 \
+    cargo run -p my-slint-app --features slint/mcp
+```
+
+When the address and port aren't free yet, the server retries the bind once a second for up to a minute.
+Origin validation is unchanged: only `localhost`, `127.0.0.1`, and `::1` origins are accepted.
+
 ### Running Without a Display
 
 On a machine with no display server (CI, container, agent sandbox) the regular

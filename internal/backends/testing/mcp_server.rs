@@ -19,6 +19,8 @@ use futures_lite::{AsyncReadExt, AsyncWriteExt};
 use i_slint_core::api::EventLoopError;
 use serde_json::Value;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use crate::introspection::{self, IntrospectionState, dispatch, proto};
 use introspection::{handle_to_index, index_to_handle};
@@ -188,7 +190,7 @@ fn annotate_handle_fields(schema: &mut Value) {
 }
 
 fn tool_definitions() -> Value {
-    let tools: Vec<Value> = TOOLS
+    let mut tools: Vec<Value> = TOOLS
         .iter()
         .map(|def| {
             let mut schema =
@@ -223,7 +225,59 @@ fn tool_definitions() -> Value {
         })
         .collect();
 
+    tools.extend(lock_extension_tools().iter().map(|tool| {
+        serde_json::json!({
+            "name": tool.name,
+            "description": tool.description,
+            "inputSchema": tool.input_schema.clone(),
+        })
+    }));
+
     serde_json::json!({ "tools": tools })
+}
+
+// ============================================================================
+// Tool extension registry
+// ============================================================================
+
+/// A tool that a product adds to this server next to Slint's built-in tools.
+///
+/// Register it with [`register_tool`]. The server advertises the tool in `tools/list`,
+/// after the built-ins, and dispatches `tools/call` for it to its handler.
+pub struct ExtensionTool {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub input_schema: Value,
+    pub handler: Box<dyn Fn(Value) -> Result<Value, String> + Send + Sync>,
+}
+
+/// The extension tools registered in this process, in registration order.
+fn extension_tools() -> &'static Mutex<Vec<Arc<ExtensionTool>>> {
+    static REGISTRY: OnceLock<Mutex<Vec<Arc<ExtensionTool>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn lock_extension_tools() -> MutexGuard<'static, Vec<Arc<ExtensionTool>>> {
+    extension_tools().lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Adds `tool` to the tools this server advertises and dispatches.
+///
+/// Returns `Err` when `tool.name` is the name of a built-in tool, which an extension
+/// tool must not shadow. Registering a name that is already registered replaces the
+/// tool registered under it, so `tools/list` never advertises a name twice.
+pub fn register_tool(tool: ExtensionTool) -> Result<(), String> {
+    if TOOLS.iter().any(|def| def.name == tool.name) {
+        return Err(format!("{} is a built-in tool", tool.name));
+    }
+
+    let tool = Arc::new(tool);
+    let mut registered = lock_extension_tools();
+    match registered.iter_mut().find(|existing| existing.name == tool.name) {
+        Some(existing) => *existing = tool,
+        None => registered.push(tool),
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -538,7 +592,14 @@ async fn handle_tool_call(
                 serde_json::to_value(response).map_err(|e| format!("serialize error: {e}"))?,
             ))
         }
-        _ => Err(format!("Unknown tool: {name}")),
+        _ => {
+            // A name that is not built-in may come from the extension registry.
+            let tool = lock_extension_tools().iter().find(|tool| tool.name == name).cloned();
+            match tool {
+                Some(tool) => Ok(ToolResult::Json((tool.handler)(args.clone())?)),
+                None => Err(format!("Unknown tool: {name}")),
+            }
+        }
     }
 }
 
@@ -961,14 +1022,38 @@ async fn handle_connection(state: &IntrospectionState, mut stream: async_net::Tc
     }
 }
 
-async fn run_server(state: Rc<IntrospectionState>, port: u16) {
-    let addr = format!("127.0.0.1:{port}");
-    let listener = match async_net::TcpListener::bind(&addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("MCP server: failed to bind to {addr}: {e}");
-            return;
+/// How long to wait between two bind attempts.
+const BIND_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How many times the server attempts to bind before it gives up.
+const BIND_RETRY_ATTEMPTS: u32 = 60;
+
+/// Binds `addr` once, reporting a failure instead of ending the server.
+async fn bind_once(addr: &str) -> Result<async_net::TcpListener, String> {
+    async_net::TcpListener::bind(addr).await.map_err(|e| e.to_string())
+}
+
+async fn run_server(state: Rc<IntrospectionState>, port: u16, bind: String) {
+    let addr = format!("{bind}:{port}");
+    let mut listener = None;
+    for attempt in 1..=BIND_RETRY_ATTEMPTS {
+        match bind_once(&addr).await {
+            Ok(bound) => {
+                listener = Some(bound);
+                break;
+            }
+            Err(e) => {
+                eprintln!("MCP server: failed to bind to {addr}: {e}");
+                if attempt < BIND_RETRY_ATTEMPTS {
+                    crate::search_api::wait_for(BIND_RETRY_INTERVAL).await;
+                }
+            }
         }
+    }
+
+    let Some(listener) = listener else {
+        eprintln!("MCP server: giving up after {BIND_RETRY_ATTEMPTS} bind attempts on {addr}");
+        return;
     };
     eprintln!("Slint MCP server listening on http://{addr}/mcp");
 
@@ -1001,6 +1086,11 @@ thread_local! {
     static INIT_INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The address the server binds to: the configured one, or loopback when there is none.
+fn resolve_bind_address(configured: Option<&str>) -> String {
+    configured.unwrap_or("127.0.0.1").to_string()
+}
+
 pub fn init() -> Result<(), EventLoopError> {
     let Ok(port_str) = std::env::var("SLINT_MCP_PORT") else {
         return Ok(());
@@ -1016,6 +1106,10 @@ pub fn init() -> Result<(), EventLoopError> {
     if INIT_INSTALLED.with(|installed| installed.get()) {
         return Ok(());
     }
+
+    let configured_bind = std::env::var("SLINT_MCP_BIND").ok();
+    let configured_bind = configured_bind.as_deref().map(str::trim).filter(|bind| !bind.is_empty());
+    let bind_address = resolve_bind_address(configured_bind);
 
     introspection::ensure_window_tracking()?;
     let state = introspection::shared_state();
@@ -1044,9 +1138,10 @@ pub fn init() -> Result<(), EventLoopError> {
         }
 
         let state = state_clone.clone();
+        let bind = bind_address.clone();
         let spawn_result = i_slint_core::with_global_context(
             || panic!("uninitialized platform"),
-            |context| context.spawn_local(async move { run_server(state, port).await }),
+            |context| context.spawn_local(async move { run_server(state, port, bind).await }),
         );
         match spawn_result {
             Ok(Ok(join_handle)) => {
@@ -1474,7 +1569,12 @@ mod tests {
     fn test_tool_definitions_structure() {
         let defs = tool_definitions();
         let tools = defs["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), TOOLS.len());
+        // Tools registered by other tests follow the built-ins, so the list starts with
+        // exactly the built-ins, in table order.
+        assert!(tools.len() >= TOOLS.len());
+        let built_in_names: Vec<&str> =
+            tools.iter().take(TOOLS.len()).map(|tool| tool["name"].as_str().unwrap()).collect();
+        assert_eq!(built_in_names, TOOLS.iter().map(|def| def.name).collect::<Vec<_>>());
         for tool in tools {
             assert!(tool.get("name").and_then(|v| v.as_str()).is_some());
             assert!(tool.get("description").and_then(|v| v.as_str()).is_some());
@@ -1585,5 +1685,82 @@ mod tests {
         let req: proto::RequestInvokeElementAccessibilityAction =
             serde_json::from_value(json).unwrap();
         assert_eq!(req.action, proto::ElementAccessibilityAction::Increment as i32);
+    }
+
+    #[test]
+    fn bind_address_defaults_to_loopback() {
+        assert_eq!(resolve_bind_address(None), "127.0.0.1");
+    }
+
+    #[test]
+    fn bind_address_uses_the_configured_value() {
+        assert_eq!(resolve_bind_address(Some("192.168.1.103")), "192.168.1.103");
+    }
+
+    /// The extension tool the tests below register. Both registering tests use it, so
+    /// whichever registration the registry holds satisfies both assertions.
+    fn appos_test_tool() -> ExtensionTool {
+        ExtensionTool {
+            name: "appos_test_tool",
+            description: "A tool registered by a test.",
+            input_schema: serde_json::json!({ "type": "object", "properties": {} }),
+            handler: Box::new(|_args| Ok(serde_json::json!({ "ok": true }))),
+        }
+    }
+
+    #[test]
+    fn a_registered_tool_appears_in_the_tool_list() {
+        register_tool(appos_test_tool()).expect("registering an extension tool");
+
+        let definitions = tool_definitions();
+        let tools = definitions["tools"].as_array().expect("the tools array");
+        let position = tools
+            .iter()
+            .position(|tool| tool["name"] == "appos_test_tool")
+            .expect("the registered tool is missing from tools/list");
+        assert!(position >= TOOLS.len(), "extension tools come after the built-ins");
+    }
+
+    #[test]
+    fn a_registered_tool_is_dispatched() {
+        register_tool(appos_test_tool()).expect("registering an extension tool");
+
+        let state = make_state();
+        let result = block_on(handle_tool_call(&state, "appos_test_tool", &serde_json::json!({})))
+            .expect("the registered tool should be dispatched");
+        let ToolResult::Json(value) = result else { panic!("expected a json result") };
+        assert_eq!(value, serde_json::json!({ "ok": true }));
+    }
+
+    #[test]
+    fn a_tool_name_that_shadows_a_builtin_is_refused() {
+        let mut tool = appos_test_tool();
+        tool.name = "get_element_tree";
+        assert!(register_tool(tool).is_err());
+    }
+
+    #[test]
+    fn an_unknown_tool_is_still_an_error() {
+        let state = make_state();
+        assert!(block_on(handle_tool_call(&state, "nope", &serde_json::json!({}))).is_err());
+    }
+
+    #[test]
+    fn a_bind_to_an_occupied_port_fails() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+        let addr = occupied.local_addr().expect("the occupied address").to_string();
+        assert!(block_on(bind_once(&addr)).is_err());
+    }
+
+    #[test]
+    fn the_retry_policy_is_bounded() {
+        assert_eq!(BIND_RETRY_ATTEMPTS, 60);
+        assert_eq!(BIND_RETRY_INTERVAL, std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_non_loopback_origin_is_still_refused() {
+        let headers = [("origin".into(), "http://192.168.1.103:8080".into())];
+        assert!(validate_origin(&headers).is_err());
     }
 }

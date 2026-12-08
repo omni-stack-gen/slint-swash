@@ -1136,7 +1136,7 @@ impl ElementHandle {
     }
 }
 
-async fn wait_for(duration: std::time::Duration) {
+pub(crate) async fn wait_for(duration: std::time::Duration) {
     enum AsyncTimerState {
         Starting,
         Waiting(std::task::Waker),
