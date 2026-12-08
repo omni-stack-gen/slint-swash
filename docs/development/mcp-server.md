@@ -146,8 +146,8 @@ register_tool(ExtensionTool {
 ```
 
 `tools/list` advertises a registered tool after the built-ins, and `tools/call` dispatches to its handler.
-`register_tool` returns `Err` for the name of a built-in tool.
-Registering a name that is already registered replaces the tool registered under it.
+`register_tool` returns `Err` for the name of a built-in tool, and for a name that is already registered.
+The error says which of the two it was.
 
 ## Key Files
 

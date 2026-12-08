@@ -264,19 +264,18 @@ fn lock_extension_tools() -> MutexGuard<'static, Vec<Arc<ExtensionTool>>> {
 /// Adds `tool` to the tools this server advertises and dispatches.
 ///
 /// Returns `Err` when `tool.name` is the name of a built-in tool, which an extension
-/// tool must not shadow. Registering a name that is already registered replaces the
-/// tool registered under it, so `tools/list` never advertises a name twice.
+/// tool must not shadow, or the name of a tool that is already registered. The error
+/// says which of the two it was.
 pub fn register_tool(tool: ExtensionTool) -> Result<(), String> {
     if TOOLS.iter().any(|def| def.name == tool.name) {
         return Err(format!("{} is a built-in tool", tool.name));
     }
 
-    let tool = Arc::new(tool);
     let mut registered = lock_extension_tools();
-    match registered.iter_mut().find(|existing| existing.name == tool.name) {
-        Some(existing) => *existing = tool,
-        None => registered.push(tool),
+    if registered.iter().any(|existing| existing.name == tool.name) {
+        return Err(format!("{} is already registered", tool.name));
     }
+    registered.push(Arc::new(tool));
     Ok(())
 }
 
@@ -1697,11 +1696,11 @@ mod tests {
         assert_eq!(resolve_bind_address(Some("192.168.1.103")), "192.168.1.103");
     }
 
-    /// The extension tool the tests below register. Both registering tests use it, so
-    /// whichever registration the registry holds satisfies both assertions.
-    fn appos_test_tool() -> ExtensionTool {
+    /// An extension tool named `name`. Every test registers its own name, because a name
+    /// can only be registered once per process.
+    fn extension_tool(name: &'static str) -> ExtensionTool {
         ExtensionTool {
-            name: "appos_test_tool",
+            name,
             description: "A tool registered by a test.",
             input_schema: serde_json::json!({ "type": "object", "properties": {} }),
             handler: Box::new(|_args| Ok(serde_json::json!({ "ok": true }))),
@@ -1710,33 +1709,56 @@ mod tests {
 
     #[test]
     fn a_registered_tool_appears_in_the_tool_list() {
-        register_tool(appos_test_tool()).expect("registering an extension tool");
+        register_tool(extension_tool("appos_list_tool")).expect("registering an extension tool");
 
         let definitions = tool_definitions();
         let tools = definitions["tools"].as_array().expect("the tools array");
         let position = tools
             .iter()
-            .position(|tool| tool["name"] == "appos_test_tool")
+            .position(|tool| tool["name"] == "appos_list_tool")
             .expect("the registered tool is missing from tools/list");
         assert!(position >= TOOLS.len(), "extension tools come after the built-ins");
     }
 
     #[test]
     fn a_registered_tool_is_dispatched() {
-        register_tool(appos_test_tool()).expect("registering an extension tool");
+        register_tool(extension_tool("appos_dispatch_tool"))
+            .expect("registering an extension tool");
 
         let state = make_state();
-        let result = block_on(handle_tool_call(&state, "appos_test_tool", &serde_json::json!({})))
-            .expect("the registered tool should be dispatched");
+        let result =
+            block_on(handle_tool_call(&state, "appos_dispatch_tool", &serde_json::json!({})))
+                .expect("the registered tool should be dispatched");
         let ToolResult::Json(value) = result else { panic!("expected a json result") };
         assert_eq!(value, serde_json::json!({ "ok": true }));
     }
 
     #[test]
     fn a_tool_name_that_shadows_a_builtin_is_refused() {
-        let mut tool = appos_test_tool();
-        tool.name = "get_element_tree";
-        assert!(register_tool(tool).is_err());
+        let error = register_tool(extension_tool("get_element_tree"))
+            .expect_err("a built-in tool name must be refused");
+        assert!(error.contains("built-in"), "the error should name the built-in case: {error}");
+    }
+
+    #[test]
+    fn a_second_registration_of_the_same_name_is_refused() {
+        register_tool(extension_tool("appos_test_tool")).expect("the first registration");
+
+        // The second handler answers differently, so the dispatch below tells which
+        // registration the registry kept.
+        let mut second = extension_tool("appos_test_tool");
+        second.handler = Box::new(|_args| Ok(serde_json::json!({ "ok": false })));
+        let error = register_tool(second).expect_err("a second registration of the same name");
+        assert!(
+            error.contains("already registered"),
+            "the error should name the duplicate case: {error}"
+        );
+
+        let state = make_state();
+        let result = block_on(handle_tool_call(&state, "appos_test_tool", &serde_json::json!({})))
+            .expect("the first registration should still be dispatched");
+        let ToolResult::Json(value) = result else { panic!("expected a json result") };
+        assert_eq!(value, serde_json::json!({ "ok": true }));
     }
 
     #[test]
