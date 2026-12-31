@@ -69,6 +69,7 @@ raw-window-handle-06 = ["i-slint-core/raw-window-handle-06", "i-slint-backend-wi
 
 system-testing = ["renderer-software", "i-slint-backend-testing/system-testing"]
 mcp = ["renderer-software", "i-slint-backend-testing/mcp"]
+mcp-private = ["renderer-software", "i-slint-backend-testing/mcp"]
 
 unstable-wgpu-29 = [
   "i-slint-core/unstable-wgpu-29",
