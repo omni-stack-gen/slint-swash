@@ -127,6 +127,10 @@ live-preview = ["dep:i-slint-live-preview"]
 ## This is a developer/debug feature. It is not recommended to enable it in production builds.
 mcp = ["std", "i-slint-backend-selector/mcp"]
 
+## Enable observation-only MCP on an application-supplied private Unix socket.
+## This feature does not activate the environment-controlled TCP server.
+mcp-private = ["std", "i-slint-backend-selector/mcp-private"]
+
 ## Enable support for controlling the application from a system testing tool.
 ##
 ## When this feature is enabled and the `SLINT_TEST_SERVER` environment variable is set

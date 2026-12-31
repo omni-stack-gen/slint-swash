@@ -15,8 +15,10 @@
 //! ```
 
 use base64::Engine;
-use futures_lite::{AsyncReadExt, AsyncWriteExt};
+use futures_lite::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use i_slint_core::api::EventLoopError;
+#[cfg(unix)]
+use i_slint_core::api::PlatformError;
 use serde_json::Value;
 use std::rc::Rc;
 
@@ -187,9 +189,34 @@ fn annotate_handle_fields(schema: &mut Value) {
     }
 }
 
-fn tool_definitions() -> Value {
+#[derive(Clone, Copy)]
+enum Access {
+    Interactive,
+    Observe,
+}
+
+impl Access {
+    fn allows(self, tool: &str) -> bool {
+        match self {
+            Self::Interactive => true,
+            Self::Observe => matches!(
+                tool,
+                "list_windows"
+                    | "get_window_properties"
+                    | "get_element_tree"
+                    | "get_element_properties"
+                    | "find_elements_by_id"
+                    | "query_element_descendants"
+                    | "take_screenshot"
+            ),
+        }
+    }
+}
+
+fn tool_definitions(access: Access) -> Value {
     let tools: Vec<Value> = TOOLS
         .iter()
+        .filter(|tool| access.allows(tool.name))
         .map(|def| {
             let mut schema =
                 mcp_schemas::proto_input_schema(def.request_type).unwrap_or_else(|| {
@@ -562,7 +589,12 @@ fn json_rpc_error(id: &Value, code: i32, message: String) -> Value {
     })
 }
 
+#[cfg(test)]
 async fn handle_mcp_request(state: &IntrospectionState, body: &str) -> Option<Value> {
+    handle_request(state, body, Access::Interactive).await
+}
+
+async fn handle_request(state: &IntrospectionState, body: &str, access: Access) -> Option<Value> {
     let request: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return Some(json_rpc_error(&Value::Null, -32700, format!("Parse error: {e}"))),
@@ -592,7 +624,9 @@ async fn handle_mcp_request(state: &IntrospectionState, body: &str) -> Option<Va
                     "name": "slint-mcp-embedded",
                     "version": "0.1.0"
                 },
-                "instructions": concat!(
+                "instructions": match access {
+                    Access::Observe => "Inspect the running Slint windows, element tree and screenshots. This endpoint accepts observation tools only.",
+                    Access::Interactive => concat!(
                     "This is an embedded MCP server in a running Slint application. ",
                     "It lets you inspect and interact with the application's UI in real time.\n\n",
 
@@ -664,19 +698,25 @@ async fn handle_mcp_request(state: &IntrospectionState, body: &str) -> Option<Va
                     "- For sliders: use invoke_accessibility_action with 'Increment'/'Decrement', set_element_value with the numeric value as a string, or drag_element to drag the thumb to a position.\n",
                     "- For drag gestures (scrollable areas, drag handles, custom sliders): use drag_element with the target position in logical coordinates.\n",
                     "- For checkboxes/switches: use click_element or invoke_accessibility_action with 'Default_'.\n"
-                )
+                    ),
+                }
             }),
         ),
         "notifications/initialized" => {
             return None;
         }
-        "tools/list" => json_rpc_success(&id, tool_definitions()),
+        "tools/list" => json_rpc_success(&id, tool_definitions(access)),
         "tools/call" => {
             let params = request.get("params").cloned().unwrap_or(serde_json::json!({}));
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let tool_args = params.get("arguments").cloned().unwrap_or(serde_json::json!({}));
 
-            match handle_tool_call(state, tool_name, &tool_args).await {
+            let outcome = if access.allows(tool_name) {
+                handle_tool_call(state, tool_name, &tool_args).await
+            } else {
+                Err("Tool is unavailable in observation mode".into())
+            };
+            match outcome {
                 Ok(result) => {
                     let content = match result {
                         ToolResult::Image { png_data, meta } => {
@@ -728,7 +768,7 @@ async fn handle_mcp_request(state: &IntrospectionState, body: &str) -> Option<Va
 // ============================================================================
 
 async fn read_http_request(
-    stream: &mut async_net::TcpStream,
+    stream: &mut (impl AsyncRead + Unpin),
     carry: Vec<u8>,
 ) -> Result<(String, String, Vec<(String, String)>, Vec<u8>, Vec<u8>), String> {
     let mut buf = carry;
@@ -807,7 +847,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 async fn write_http_response(
-    stream: &mut async_net::TcpStream,
+    stream: &mut (impl AsyncWrite + Unpin),
     status: u16,
     status_text: &str,
     headers: &[(&str, &str)],
@@ -850,7 +890,11 @@ fn wants_close(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(k, v)| k == "connection" && v.eq_ignore_ascii_case("close"))
 }
 
-async fn handle_connection(state: &IntrospectionState, mut stream: async_net::TcpStream) {
+async fn handle_connection(
+    state: &IntrospectionState,
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    access: Access,
+) {
     let mut carry = Vec::new();
 
     loop {
@@ -933,7 +977,7 @@ async fn handle_connection(state: &IntrospectionState, mut stream: async_net::Tc
                     continue;
                 }
             };
-            let response = handle_mcp_request(state, &body_str).await;
+            let response = handle_request(state, &body_str, access).await;
 
             let resp_headers = [
                 ("Content-Type", "application/json"),
@@ -976,18 +1020,46 @@ async fn run_server(state: Rc<IntrospectionState>, port: u16) {
         match listener.accept().await {
             Ok((stream, _peer)) => {
                 stream.set_nodelay(true).ok();
-                let state = state.clone();
-                let _ = i_slint_core::with_global_context(
-                    || panic!("uninitialized platform"),
-                    |context| {
-                        let _ = context.spawn_local(async move {
-                            handle_connection(&state, stream).await;
-                        });
-                    },
-                );
+                spawn_connection(state.clone(), stream, Access::Interactive);
             }
             Err(e) => {
                 eprintln!("MCP server: accept error: {e}");
+            }
+        }
+    }
+}
+
+fn spawn_connection(
+    state: Rc<IntrospectionState>,
+    stream: impl AsyncRead + AsyncWrite + Unpin + 'static,
+    access: Access,
+) {
+    let _ = i_slint_core::with_global_context(
+        || panic!("uninitialized platform"),
+        |context| {
+            let _ = context.spawn_local(async move {
+                handle_connection(&state, stream, access).await;
+            });
+        },
+    );
+}
+
+#[derive(Clone)]
+enum Endpoint {
+    Tcp(u16),
+    #[cfg(unix)]
+    Unix(async_net::unix::UnixListener),
+}
+
+impl Endpoint {
+    async fn serve(self, state: Rc<IntrospectionState>) {
+        match self {
+            Self::Tcp(port) => run_server(state, port).await,
+            #[cfg(unix)]
+            Self::Unix(listener) => {
+                while let Ok((stream, _)) = listener.accept().await {
+                    spawn_connection(state.clone(), stream, Access::Observe);
+                }
             }
         }
     }
@@ -1017,6 +1089,27 @@ pub fn init() -> Result<(), EventLoopError> {
         return Ok(());
     }
 
+    install(Endpoint::Tcp(port))
+}
+
+/// Install the observation-only MCP server on a caller-owned filesystem socket.
+#[cfg(unix)]
+pub fn init_observation(listener: std::os::unix::net::UnixListener) -> Result<(), PlatformError> {
+    if INIT_INSTALLED.with(|installed| installed.get()) {
+        return Err(PlatformError::Other("An MCP endpoint is already installed".into()));
+    }
+    let address = listener.local_addr().map_err(|err| PlatformError::OtherError(Box::new(err)))?;
+    if address.as_pathname().is_none() {
+        return Err(PlatformError::Other(
+            "MCP observation requires a filesystem Unix socket".into(),
+        ));
+    }
+    let listener = async_net::unix::UnixListener::try_from(listener)
+        .map_err(|err| PlatformError::OtherError(Box::new(err)))?;
+    install(Endpoint::Unix(listener)).map_err(|_| PlatformError::NoEventLoopProvider)
+}
+
+fn install(endpoint: Endpoint) -> Result<(), EventLoopError> {
     introspection::ensure_window_tracking()?;
     let state = introspection::shared_state();
 
@@ -1044,9 +1137,10 @@ pub fn init() -> Result<(), EventLoopError> {
         }
 
         let state = state_clone.clone();
+        let endpoint = endpoint.clone();
         let spawn_result = i_slint_core::with_global_context(
             || panic!("uninitialized platform"),
-            |context| context.spawn_local(async move { run_server(state, port).await }),
+            |context| context.spawn_local(async move { endpoint.serve(state).await }),
         );
         match spawn_result {
             Ok(Ok(join_handle)) => {
@@ -1390,6 +1484,37 @@ mod tests {
     }
 
     #[test]
+    fn test_observation_endpoint_never_dispatches_input() {
+        let state = IntrospectionState::new();
+        let resp = block_on(handle_request(
+            &state,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            Access::Observe,
+        ))
+        .unwrap();
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 7);
+        assert!(tools.iter().any(|tool| tool["name"] == "take_screenshot"));
+        for tool in [
+            "click_element",
+            "invoke_accessibility_action",
+            "set_element_value",
+            "dispatch_key_event",
+        ] {
+            assert!(!tools.iter().any(|entry| entry["name"] == tool));
+            let msg = serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+                                        "params":{"name":tool,"arguments":{"elementHandle":{}}}});
+            let response =
+                block_on(handle_request(&state, &msg.to_string(), Access::Observe)).unwrap();
+            assert_eq!(response["result"]["isError"], true);
+            assert_eq!(
+                response["result"]["content"][0]["text"],
+                "Error: Tool is unavailable in observation mode"
+            );
+        }
+    }
+
+    #[test]
     fn test_mcp_tools_call_list_windows() {
         let state = make_state();
         let resp = block_on(handle_mcp_request(
@@ -1451,7 +1576,7 @@ mod tests {
         // The window and element handle schemas would otherwise be byte-identical
         // {index, generation} objects. Verify the disambiguating descriptions are
         // present and differ, so clients can tell the two kinds apart.
-        let defs = tool_definitions();
+        let defs = tool_definitions(Access::Interactive);
         let tools = defs["tools"].as_array().unwrap();
         let find = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap().clone();
 
@@ -1472,7 +1597,7 @@ mod tests {
 
     #[test]
     fn test_tool_definitions_structure() {
-        let defs = tool_definitions();
+        let defs = tool_definitions(Access::Interactive);
         let tools = defs["tools"].as_array().unwrap();
         assert_eq!(tools.len(), TOOLS.len());
         for tool in tools {

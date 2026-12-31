@@ -446,6 +446,20 @@ pub mod platform {
         Ok(())
     }
 
+    /// Enable observation-only Slint MCP on a trusted owner's Unix listener.
+    ///
+    /// Call on the Slint UI thread after installing its platform with an event-loop
+    /// proxy and before showing the first window. The owner must bind the listener
+    /// in a private filesystem location and control who can connect. The endpoint
+    /// can inspect windows and request snapshots. Input stays with the platform.
+    /// Enabling `mcp-private` alone does not start a TCP listener.
+    #[cfg(all(unix, feature = "mcp-private"))]
+    pub fn set_private_mcp_listener(
+        listener: std::os::unix::net::UnixListener,
+    ) -> Result<(), crate::PlatformError> {
+        i_slint_backend_selector::init_private_mcp(listener)
+    }
+
     /// This module contains the [`femtovg_renderer::FemtoVGRenderer`] and related types.
     ///
     /// It is only enabled when the `renderer-femtovg` Slint feature is enabled.
