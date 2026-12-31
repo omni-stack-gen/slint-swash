@@ -179,6 +179,10 @@ pub fn init_testing_backends() {
     }
 }
 
+/// Install an observation-only MCP endpoint on a private Unix socket.
+#[cfg(all(unix, feature = "mcp-private"))]
+pub use i_slint_backend_testing::mcp_server::init_observation as init_private_mcp;
+
 /// Run the callback with the platform abstraction.
 /// Create the backend if it does not exist yet
 pub fn with_platform<R>(
